@@ -1,5 +1,6 @@
 import os
 import hashlib
+import hmac
 import sqlite3
 from collections import Counter
 from typing import Optional, Dict, Any, List, Tuple
@@ -19,8 +20,23 @@ DISPOSABLE_DOMAINS = {
 }
 
 
-def hash_password(password: str) -> str:#functie hash sha256 pentru parola
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+def hash_password(password: str) -> str:#hash pbkdf2 cu sare pentru parola
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return f"pbkdf2$200000${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:#verifica parola (pbkdf2 sau sha256 vechi)
+    try:#hash corupt in db = parola gresita, nu crash
+        if stored.startswith("pbkdf2$"):
+            _, iterations, salt_hex, hash_hex = stored.split("$")
+            digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iterations))
+            return hmac.compare_digest(digest.hex(), hash_hex)
+        if len(stored) == 64 and all(c in "0123456789abcdef" for c in stored.lower()):#format vechi sha256 fara sare
+            return hmac.compare_digest(hashlib.sha256(password.encode("utf-8")).hexdigest(), stored.lower())
+    except (ValueError, TypeError):
+        pass
+    return False
 
 
 def validate_real_email(raw_email: str) -> Tuple[bool, str, str]:#verificare format email si server mx
@@ -75,7 +91,10 @@ def login_user(username: str, password: str) -> Optional[Dict[str, Any]]:#verifi
             "SELECT id, username, email, password_hash, avatar_path, created_at FROM users WHERE username = ?",
             (username.strip(),),
         ).fetchone()
-        if row and row["password_hash"] == hash_password(password):
+        if row and verify_password(password, row["password_hash"]):
+            if not row["password_hash"].startswith("pbkdf2$"):#migrare hash vechi la pbkdf2
+                with conn:
+                    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), row["id"]))
             return dict(row)
         return None
     finally:

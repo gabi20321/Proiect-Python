@@ -106,7 +106,7 @@ class DashboardUI:
         self.current_tracks, self.selected_track, self.current_half_stars = [], None, 0
         self.image_cache, self.card_registry, self.lazy_slots = {}, {}, []
         self._lazy_after_id, self.last_cols = None, 0
-        self._search_after_id = None
+        self._search_after_id, self._pre_search_view = None, "explore"
         self._resize_after_id = None
         self.placeholder_img = self._build_placeholder_ctk((140, 140))
 
@@ -221,7 +221,7 @@ class DashboardUI:
 
     def _on_canvas_configure(self, event):#rearanjare coloane la redimensionarea ferestrei
         self.canvas.itemconfig(self.canvas_window, width=event.width)
-        if self.current_view in ("explore", "foryou", "library") and self.current_tracks:
+        if self.current_view in ("explore", "foryou", "library", "search") and self.current_tracks:
             new_cols = max(2, event.width // 176)
             if new_cols != self.last_cols:
                 if self._resize_after_id:
@@ -704,6 +704,21 @@ class DashboardUI:
          if self._search_after_id:
             self.root.after_cancel(self._search_after_id)
          self._search_after_id = self.root.after(250, self._execute_live_search)
+
+    def _execute_live_search(self):#cautare live in catalogul local
+        self._search_after_id = None
+        if not (q := self.search_entry.get().strip()):
+            if self.current_view == "search":
+                self.switch_tab(self._pre_search_view)
+            return
+        if self.current_view != "search":
+            self._pre_search_view = self.current_view
+        self.current_view = "search"
+        self.sub_filter_bar.pack_forget()
+        self.current_tracks = hits = search_local_tracks(q)
+        self.section_title.configure(text=f"REZULTATE PENTRU \"{q.upper()}\"")
+        self.section_subtitle.configure(text=f"{len(hits)} piese gasite")
+        self.render_poster_grid(hits)
 
     def trigger_online_search(self):#pornire cautare si descarcare piese noi de pe internet
         if not (q := self.search_entry.get().strip()):

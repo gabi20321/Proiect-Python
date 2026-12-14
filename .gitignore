@@ -4,7 +4,6 @@ venv/
 .venv/
 __pycache__/
 *.py[cod]
-avatars/
 
 # configurari editor
 .vscode/
@@ -19,7 +18,6 @@ avatars/
 musicmeter_v2.db
 catalog.json
 users.json
-requirements.txt
 
 # imagini descarcate sau incarcate local
 covers/
