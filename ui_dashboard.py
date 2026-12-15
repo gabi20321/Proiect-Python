@@ -8,9 +8,11 @@ from collections import Counter
 
 from config import THEME, BASE_DIR
 from database import get_all_tracks, search_local_tracks
-from providers import search_online_catalog, ensure_initial_catalog
+from providers import search_online_catalog, ensure_initial_catalog, download_preview
+from player import PreviewPlayer, PREVIEW_LEN
 from engine import recommend_for_user
 import auth
+import playlists
 
 
 class ToolTip:
@@ -107,11 +109,19 @@ class DashboardUI:
         self.image_cache, self.card_registry, self.lazy_slots = {}, {}, []
         self._lazy_after_id, self.last_cols = None, 0
         self._search_after_id, self._pre_search_view = None, "explore"
-        self._resize_after_id = None
+        self._resize_after_id, self._layout_after_id, self._layout_key = None, None, None
+        self.grid_cards, self._grid_holder, self.cover_size, self.layout_mode, self._wrap_labels = [], None, 200, "wide", []
+        self.player, self._preview_after_id, self._preview_req = PreviewPlayer(), None, 0
         self.placeholder_img = self._build_placeholder_ctk((140, 140))
+        self.placeholder_small = self._build_placeholder_ctk((56, 56))
+        self.open_playlist_id, self._mix_running, self.btn_mix, self._pl_menu = None, False, None, None
 
         self.build_shell()
         self._setup_smooth_scroll()
+        #add=True ca sa nu inlocuim handler-ul de scalare al CTk
+        self.root.bind("<Configure>", self._on_root_configure, add=True)
+        self.root.update_idletasks()
+        self._apply_layout(self.root.winfo_width())
         threading.Thread(target=self._init_catalog_bg, daemon=True).start()
 
     def _build_placeholder_ctk(self, size):#creare imagine implicita pt posterele fara coperta
@@ -131,13 +141,15 @@ class DashboardUI:
         nav_in.pack(fill="x", padx=24, pady=12)
 
         #logo aplicatie
-        brand = ctk.CTkFrame(nav_in, fg_color="transparent")
+        self.brand = brand = ctk.CTkFrame(nav_in, fg_color="transparent")
         brand.pack(side="left", padx=(0, 24))
         ctk.CTkLabel(brand, text="o", text_color=THEME["accent"], font=(THEME["font"], 18, "bold")).pack(side="left")
-        ctk.CTkLabel(brand, text=" MUSICMETER", text_color=THEME["text_main"], font=(THEME["font"], 15, "bold")).pack(side="left", padx=(4, 0))
+        self.brand_name = ctk.CTkLabel(brand, text=" MUSICMETER", text_color=THEME["text_main"], font=(THEME["font"], 15, "bold"))
+        self.brand_name.pack(side="left", padx=(4, 0))
 
-        #butoane meniu navigare
-        self.nav_buttons = {}
+        #butoane meniu navigare (text lung, text scurt pt ferestre inguste)
+        self.nav_buttons, self.nav_texts = {}, {"explore": ("EXPLOREAZA", "CATALOG"), "foryou": ("PENTRU TINE", "PT. TINE"),
+                                                "library": ("BIBLIOTECA", "BIBLIO"), "profile": ("PROFIL", "PROFIL")}
         for k, text in [("explore", "EXPLOREAZA"), ("foryou", "PENTRU TINE"), ("library", "BIBLIOTECA"), ("profile", "PROFIL")]:
             btn = ctk.CTkButton(nav_in, text=text, width=108, height=36, corner_radius=8, fg_color="transparent",
                                 hover_color=THEME["bg_card_hover"], text_color=THEME["text_muted"],
@@ -148,7 +160,7 @@ class DashboardUI:
         #buton deconectare si avatar
         ctk.CTkButton(nav_in, text="IESIRE", width=72, height=36, corner_radius=8, fg_color=THEME["bg_card"],
                       hover_color=THEME["danger"], text_color=THEME["text_sub"], font=(THEME["font"], 11, "bold"),
-                      command=self.on_logout).pack(side="right", padx=(8, 0))
+                      command=self._logout).pack(side="right", padx=(8, 0))
 
         self.nav_avatar_lbl = ctk.CTkLabel(nav_in, text="", cursor="hand2")
         self.nav_avatar_lbl.pack(side="right", padx=8)
@@ -178,6 +190,13 @@ class DashboardUI:
                                       border_width=1, border_color=THEME["border"])
         self.inspector.pack(side="right", fill="y", padx=(16, 0))
         self.inspector.pack_propagate(False)
+        #continut scrollabil ca butonul Salveaza sa fie accesibil si pe ferestre joase
+        self.insp_body = ctk.CTkScrollableFrame(self.inspector, fg_color="transparent", corner_radius=0,
+                                                scrollbar_button_color=THEME["border"], scrollbar_button_hover_color=THEME["accent"])
+        self.insp_body.pack(fill="both", expand=True, padx=(2, 2), pady=10)
+        self.btn_close_insp = ctk.CTkButton(self.inspector, text="X", width=30, height=30, corner_radius=8, fg_color=THEME["bg_card"],
+                                            hover_color=THEME["danger"], text_color=THEME["text_main"], font=(THEME["font"], 12, "bold"),
+                                            command=self.hide_inspector_overlay)
         self.build_track_inspector()
 
         self.left_panel = ctk.CTkFrame(self.body, fg_color="transparent")
@@ -221,12 +240,93 @@ class DashboardUI:
 
     def _on_canvas_configure(self, event):#rearanjare coloane la redimensionarea ferestrei
         self.canvas.itemconfig(self.canvas_window, width=event.width)
-        if self.current_view in ("explore", "foryou", "library", "search") and self.current_tracks:
-            new_cols = max(2, event.width // 176)
-            if new_cols != self.last_cols:
-                if self._resize_after_id:
-                    self.root.after_cancel(self._resize_after_id)
-                self._resize_after_id = self.root.after(150, lambda: self.render_poster_grid(self.current_tracks))
+        for lbl, frac, off in self._wrap_labels:
+            if lbl.winfo_exists():
+                lbl.configure(wraplength=max(120, int(event.width / self.root._get_window_scaling() * frac) - off))
+        if self.grid_cards and self._calc_cols() != self.last_cols:
+            if self._resize_after_id:
+                self.root.after_cancel(self._resize_after_id)
+            self._resize_after_id = self.root.after(150, self._relayout_grid)
+
+    def _calc_cols(self) -> int:#numar coloane care incap in latimea curenta a grilei
+        w = self.canvas.winfo_width()
+        return max(2, (780 if w <= 20 else w) // 176)
+
+    def _arrange_grid(self, cols: int):#asezare carduri existente pe coloane egale, centrate
+        for c in range(max(cols, self.last_cols)):
+            self._grid_holder.grid_columnconfigure(c, weight=1 if c < cols else 0, uniform="card" if c < cols else "")
+        for i, card in enumerate(self.grid_cards):
+            card.grid(row=i // cols, column=i % cols)
+        self.last_cols = cols
+
+    def _relayout_grid(self):#re-aranjare carduri fara recreare, cu pastrarea pozitiei de scroll
+        self._resize_after_id = None
+        if not self.grid_cards or not self._grid_holder.winfo_exists():
+            return
+        #cardul de sus vizibil ramane sus dupa re-aranjare
+        y0 = self.canvas.canvasy(0)
+        anchor = next((c for c in self.grid_cards if c.winfo_y() + c.winfo_height() > y0), None)
+        self._arrange_grid(self._calc_cols())
+        self.content_inner.update_idletasks()
+        self._on_inner_configure(None)
+        if anchor and (region := self.canvas.cget("scrollregion")):
+            self.canvas.yview_moveto(max(0, self._grid_holder.winfo_y() + anchor.winfo_y() - 8) / max(1.0, float(region.split()[3])))
+        self._schedule_lazy_load()
+
+    def _on_root_configure(self, e):#debounce 150ms la redimensionarea ferestrei
+        if e.widget is not self.root or not self.body.winfo_exists():
+            return
+        if self._layout_after_id:
+            self.root.after_cancel(self._layout_after_id)
+        self._layout_after_id = self.root.after(150, lambda: self._apply_layout(self.root.winfo_width()))
+
+    def _apply_layout(self, width: int):#breakpoint-uri: bara de sus si panoul din dreapta dupa latimea ferestrei
+        self._layout_after_id = None
+        if not self.body.winfo_exists():
+            return
+        width = int(width / self.root._get_window_scaling())#latime logica, la fel ca minsize/geometry
+        mode = "wide" if width >= 1280 else ("mid" if width >= 1000 else "narrow")
+        key = (mode, width < 1100)
+        if key == self._layout_key:
+            return
+        self._layout_key, compact = key, width < 1100
+
+        #bara de sus: text scurt si cautare mai mica sub 1100px, fara nume aplicatie sub 1000px
+        for k, btn in self.nav_buttons.items():
+            btn.configure(text=self.nav_texts[k][compact], width=80 if compact else 108)
+        self.search_entry.configure(width=150 if compact else 240)
+        self.search_btn.configure(text="Online" if compact else "Cauta Online", width=72 if compact else 104)
+        if mode == "narrow":
+            self.brand_name.pack_forget()
+        elif not self.brand_name.winfo_ismapped():
+            self.brand_name.pack(side="left", padx=(4, 0))
+
+        #panou dreapta: 328 / 280 / ascuns (deschis ca panou peste grila la selectare)
+        insp_w, self.cover_size = {"wide": (328, 200), "mid": (280, 160), "narrow": (300, 160)}[mode]
+        self.inspector.configure(width=insp_w)
+        for lbl in (self.lbl_title, self.lbl_artist, self.lbl_meta):
+            lbl.configure(wraplength=insp_w - 56)
+        self.cover_box.configure(width=self.cover_size, height=self.cover_size)
+        #pack (nu pack_configure): CTkScrollableFrame redirectioneaza doar pack catre cadrul exterior
+        self.insp_body.pack(fill="both", expand=True, padx=(2, 2), pady=(46 if mode == "narrow" else 10, 10))
+        self.inspector.pack_forget()
+        self.hide_inspector_overlay()
+        if mode != "narrow":
+            self.inspector.pack(side="right", fill="y", padx=(16, 0), before=self.left_panel)
+        self.layout_mode = mode
+        if self.selected_track:
+            self._load_inspector_cover(self.selected_track)
+
+    def show_inspector_overlay(self):#deschidere panou detalii peste grila, in dreapta, pe ferestre inguste
+        self.inspector.place(relx=1.0, rely=0, relheight=1.0, anchor="ne")
+        self.inspector.lift()
+        self.btn_close_insp.place(relx=1.0, x=-10, y=10, anchor="ne")
+        self.btn_close_insp.lift()
+
+    def hide_inspector_overlay(self):#inchidere panou detalii afisat peste grila
+        self.btn_close_insp.place_forget()
+        if self.inspector.winfo_manager() == "place":
+            self.inspector.place_forget()
 
     def _setup_smooth_scroll(self):#configurare scroll din rotita mouse-ului
         def _in_canvas(w) -> bool:
@@ -240,6 +340,8 @@ class DashboardUI:
 
         def _on_wheel(e):
             if not _in_canvas(e.widget):
+                #shortcut: api privat CTk, bind_all-ul nostru inlocuieste handler-ul panoului scrollabil; de inlocuit daca CTk il redenumeste
+                self.insp_body._mouse_wheel_all(e)
                 return "break"
             top, bottom = self.canvas.yview()
             if top <= 0.0 and bottom >= 1.0:
@@ -261,57 +363,76 @@ class DashboardUI:
         self.nav_avatar_lbl.configure(image=self.nav_avatar_ctk)
 
     def build_track_inspector(self):#construire panou lateral cu detaliile piesei selectate
-        self.cover_box = ctk.CTkLabel(self.inspector, text="NO COVER", width=200, height=200, fg_color=THEME["bg_card"],
+        self.cover_box = ctk.CTkLabel(self.insp_body, text="NO COVER", width=200, height=200, fg_color=THEME["bg_card"],
                                       corner_radius=12, font=(THEME["font"], 16, "bold"), text_color=THEME["text_muted"])
         self.cover_box.pack(pady=(16, 12))
 
-        self.lbl_title = ctk.CTkLabel(self.inspector, text="Selecteaza o piesa", text_color=THEME["text_main"],
+        self.lbl_title = ctk.CTkLabel(self.insp_body, text="Selecteaza o piesa", text_color=THEME["text_main"],
                                       font=(THEME["font"], 15, "bold"), wraplength=280, justify="center")
         self.lbl_title.pack(pady=(0, 2), padx=12)
 
-        self.lbl_artist = ctk.CTkLabel(self.inspector, text="Click pe orice card din grila", text_color=THEME["accent"],
+        self.lbl_artist = ctk.CTkLabel(self.insp_body, text="Click pe orice card din grila", text_color=THEME["accent"],
                                        font=(THEME["font"], 12, "bold"), wraplength=280, justify="center")
         self.lbl_artist.pack(pady=(0, 6), padx=12)
 
-        self.lbl_meta = ctk.CTkLabel(self.inspector, text="", text_color=THEME["text_sub"],
+        self.lbl_meta = ctk.CTkLabel(self.insp_body, text="", text_color=THEME["text_sub"],
                                      font=(THEME["font"], 11), wraplength=280, justify="center")
         self.lbl_meta.pack(pady=(0, 8), padx=12)
 
-        self.tags_frame = ctk.CTkFrame(self.inspector, fg_color="transparent")
+        self.tags_frame = ctk.CTkFrame(self.insp_body, fg_color="transparent")
         self.tags_frame.pack(pady=(0, 10))
 
         #butoane actiune like, exclude si lista de ascultat
-        act_row = ctk.CTkFrame(self.inspector, fg_color="transparent")
-        act_row.pack(pady=(0, 12))
-        self.btn_like = ctk.CTkButton(act_row, text="Like", width=92, height=34, corner_radius=8, fg_color=THEME["bg_card"],
+        act_row = ctk.CTkFrame(self.insp_body, fg_color="transparent")
+        act_row.pack(fill="x", padx=10, pady=(0, 12))
+        act_row.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="act")#latimi egale, se ingusteaza cu panoul
+        self.btn_like = ctk.CTkButton(act_row, text="Like", width=50, height=34, corner_radius=8, fg_color=THEME["bg_card"],
                                       hover_color=THEME["accent_hover"], text_color=THEME["text_main"], font=(THEME["font"], 11, "bold"),
                                       command=lambda: self._toggle_flag("like"))
-        self.btn_like.pack(side="left", padx=4)
+        self.btn_like.grid(row=0, column=0, padx=2, sticky="ew")
 
-        self.btn_dislike = ctk.CTkButton(act_row, text="Exclude", width=88, height=34, corner_radius=8, fg_color=THEME["bg_card"],
+        self.btn_dislike = ctk.CTkButton(act_row, text="Exclude", width=50, height=34, corner_radius=8, fg_color=THEME["bg_card"],
                                          hover_color=THEME["danger_hover"], text_color=THEME["text_main"], font=(THEME["font"], 11, "bold"),
                                          command=lambda: self._toggle_flag("dislike"))
-        self.btn_dislike.pack(side="left", padx=4)
+        self.btn_dislike.grid(row=0, column=1, padx=2, sticky="ew")
 
-        self.btn_watch = ctk.CTkButton(act_row, text="+ Lista", width=80, height=34, corner_radius=8, fg_color=THEME["bg_card"],
+        self.btn_watch = ctk.CTkButton(act_row, text="+ Lista", width=50, height=34, corner_radius=8, fg_color=THEME["bg_card"],
                                        hover_color=THEME["bg_card_hover"], text_color=THEME["text_main"], font=(THEME["font"], 11, "bold"),
                                        command=lambda: self._toggle_flag("watch"))
-        self.btn_watch.pack(side="left", padx=4)
+        self.btn_watch.grid(row=0, column=2, padx=2, sticky="ew")
+
+        self.btn_playlist = ctk.CTkButton(act_row, text="Playlist", width=50, height=34, corner_radius=8, fg_color=THEME["bg_card"],
+                                          hover_color=THEME["bg_card_hover"], text_color=THEME["text_main"], font=(THEME["font"], 11, "bold"),
+                                          command=self.open_playlist_menu)
+        self.btn_playlist.grid(row=0, column=3, padx=2, sticky="ew")
+
+        #player preview 30s
+        play_row = ctk.CTkFrame(self.insp_body, fg_color="transparent")
+        play_row.pack(fill="x", padx=16, pady=(0, 12))
+        self.btn_play = ctk.CTkButton(play_row, text="Asculta", width=92, height=32, corner_radius=8, fg_color=THEME["bg_card"],
+                                      hover_color=THEME["bg_card_hover"], text_color=THEME["text_main"], font=(THEME["font"], 11, "bold"),
+                                      command=self.toggle_preview)
+        self.btn_play.pack(side="left")
+        self.lbl_preview = ctk.CTkLabel(play_row, text="0:00 / 0:30", text_color=THEME["text_sub"], font=(THEME["font"], 11))
+        self.lbl_preview.pack(side="right")
+        self.preview_bar = ctk.CTkProgressBar(play_row, width=80, height=6, fg_color=THEME["bg_card"], progress_color=THEME["accent"])
+        self.preview_bar.set(0)
+        self.preview_bar.pack(side="left", fill="x", expand=True, padx=8)
 
         #sectiune acordare stele si recenzie text
-        rating_box = ctk.CTkFrame(self.inspector, fg_color=THEME["bg_card"], corner_radius=12)
+        rating_box = ctk.CTkFrame(self.insp_body, fg_color=THEME["bg_card"], corner_radius=12)
         rating_box.pack(fill="x", padx=16, pady=(0, 12))
         self.lbl_rating_val = ctk.CTkLabel(rating_box, text="RATINGUL TAU: Fara nota", text_color=THEME["text_sub"], font=(THEME["font"], 11, "bold"))
         self.lbl_rating_val.pack(pady=(6, 2))
         self.star_widget = HalfStarRating(rating_box, on_change=self.on_star_rating_changed)
         self.star_widget.pack(pady=(0, 6))
 
-        ctk.CTkLabel(self.inspector, text="RECENZIE PERSONALA", text_color=THEME["text_sub"], font=(THEME["font"], 10, "bold")).pack(anchor="w", padx=18, pady=(0, 4))
-        self.review_text = ctk.CTkTextbox(self.inspector, height=68, fg_color=THEME["bg_input"], border_width=1,
+        ctk.CTkLabel(self.insp_body, text="RECENZIE PERSONALA", text_color=THEME["text_sub"], font=(THEME["font"], 10, "bold")).pack(anchor="w", padx=18, pady=(0, 4))
+        self.review_text = ctk.CTkTextbox(self.insp_body, height=68, fg_color=THEME["bg_input"], border_width=1,
                                           border_color=THEME["border"], text_color=THEME["text_main"], corner_radius=8)
         self.review_text.pack(fill="x", padx=16, pady=(0, 8))
 
-        ctk.CTkButton(self.inspector, text="Salveaza Recenzia & Nota", height=34, corner_radius=8, fg_color=THEME["accent"],
+        ctk.CTkButton(self.insp_body, text="Salveaza Recenzia & Nota", height=34, corner_radius=8, fg_color=THEME["accent"],
                       hover_color=THEME["accent_hover"], text_color="#000000", font=(THEME["font"], 12, "bold"),
                       command=self.save_review_and_rating).pack(fill="x", padx=16, pady=(0, 12))
 
@@ -328,6 +449,7 @@ class DashboardUI:
     def clear_content(self):#stergere carduri afisate si resetare scroll
         self.lazy_slots.clear()
         self.card_registry.clear()
+        self.grid_cards, self._grid_holder, self._wrap_labels = [], None, []
         for w in self.content_inner.winfo_children():
             w.destroy()
         self.canvas.yview_moveto(0)
@@ -358,23 +480,29 @@ class DashboardUI:
     def show_library_view(self, sub_tab: str = None):#afisare biblioteca utilizatorului pe categorii
         self.current_view = "library"
         if sub_tab:
-            self.library_filter = sub_tab
+            self.library_filter, self.open_playlist_id = sub_tab, None
         for w in self.sub_filter_bar.winfo_children():
             w.destroy()
         self.sub_filter_bar.pack(fill="x", pady=(0, 8), before=self.divider_line)
+        tabs = ctk.CTkFrame(self.sub_filter_bar, fg_color="transparent")
+        tabs.pack(fill="x")
 
-        lib = auth.get_user_library(self.user_id)
+        lib, pls = auth.get_user_library(self.user_id), playlists.get_user_playlists(self.user_id)
         for key, label in [("favorites", f"Favorite ({len(lib['favorites'])})"),
                            ("watchlist", f"+ Lista de ascultat ({len(lib['watchlist'])})"),
                            ("reviewed", f"Evaluate ({len(lib['reviewed'])})"),
-                           ("excluded", f"Excluse ({len(lib['excluded'])})")]:
+                           ("excluded", f"Excluse ({len(lib['excluded'])})"),
+                           ("playlists", f"Playlisturi ({len(pls)})")]:
             act = self.library_filter == key
-            ctk.CTkButton(self.sub_filter_bar, text=label, height=32, corner_radius=8,
+            ctk.CTkButton(tabs, text=label, height=32, corner_radius=8,
                           fg_color=THEME["accent"] if act else THEME["bg_card"],
                           text_color="#000000" if act else THEME["text_sub"],
                           hover_color=THEME["accent_hover"] if act else THEME["bg_card_hover"],
                           font=(THEME["font"], 12, "bold"), command=lambda k=key: self.show_library_view(k)).pack(side="left", padx=(0, 8))
 
+        if self.library_filter == "playlists":
+            self._show_playlists_tab(pls)
+            return
         self.current_tracks = selected = lib.get(self.library_filter, [])
         meta = {
             "favorites": ("BIBLIOTECA - PIESE FAVORITE", "Nu ai inca piese favorite", "Apasa pe 'Like' in dreptul pieselor preferate pentru a le salva aici."),
@@ -385,6 +513,162 @@ class DashboardUI:
         self.section_title.configure(text=meta[0])
         self.section_subtitle.configure(text=f"{len(selected)} piese")
         self.render_poster_grid(selected, meta[1], meta[2], "Exploreaza Catalogul", lambda: self.switch_tab("explore"))
+
+    def _pl_button(self, parent, text, cmd, accent=False, side="left"):#buton standard pt zona de playlisturi
+        btn = ctk.CTkButton(parent, text=text, height=32, corner_radius=8,
+                            fg_color=THEME["accent"] if accent else THEME["bg_card"],
+                            hover_color=THEME["accent_hover"] if accent else THEME["bg_card_hover"],
+                            text_color="#000000" if accent else THEME["text_main"],
+                            font=(THEME["font"], 11, "bold"), command=cmd)
+        btn.pack(side=side, padx=(0, 8) if side == "left" else (8, 0))
+        return btn
+
+    def _show_playlists_tab(self, pls):#afisare lista playlisturi sau playlistul deschis
+        #controalele stau in sub_filter_bar ca sa nu fie sterse la re-randarea grilei la resize
+        bar = ctk.CTkFrame(self.sub_filter_bar, fg_color="transparent")
+        bar.pack(fill="x", pady=(8, 0))
+        opened = next((p for p in pls if p["id"] == self.open_playlist_id), None)
+        if opened:
+            self._pl_button(bar, "< Inapoi", lambda: self.show_library_view("playlists"))
+            self._pl_button(bar, "Muta sus", lambda: self._move_selected("up"))
+            self._pl_button(bar, "Muta jos", lambda: self._move_selected("down"))
+            self.current_tracks = tracks = playlists.get_playlist_tracks(self.user_id, opened["id"])
+            self.section_title.configure(text=f"PLAYLIST - {opened['name'].upper()}")
+            self.section_subtitle.configure(text=f"{len(tracks)} piese")
+            self.render_poster_grid(tracks, "Playlistul este gol", "Selecteaza o piesa si apasa 'Playlist' in panoul din dreapta.")
+            return
+
+        self.open_playlist_id, self.current_tracks = None, []
+        self._pl_button(bar, "+ Playlist nou", self._new_playlist, accent=True)
+        self.btn_mix = self._pl_button(bar, "Se genereaza..." if self._mix_running else "Genereaza mix", self._generate_mix)
+        if self._mix_running:
+            self.btn_mix.configure(state="disabled")
+        self.section_title.configure(text="BIBLIOTECA - PLAYLISTURI")
+        self.section_subtitle.configure(text=f"{len(pls)} playlisturi")
+        if not pls:
+            self.render_poster_grid([], "Nu ai inca playlisturi", "Creeaza unul nou sau apasa 'Genereaza mix' pentru un playlist din recomandari.")
+            return
+
+        self.clear_content()
+        for p in pls:
+            row = ctk.CTkFrame(self.content_inner, fg_color=THEME["bg_header"], corner_radius=12, border_width=1, border_color=THEME["border"])
+            row.pack(fill="x", padx=8, pady=4)
+            rel = p["cover_path"] or ""
+            key = (rel, (56, 56))
+            img = ctk.CTkLabel(row, image=self.image_cache.get(key, self.placeholder_small), text="", width=56, height=56)
+            img.pack(side="left", padx=10, pady=8)
+            if rel and key not in self.image_cache:
+                self.lazy_slots.append({"card": row, "label": img, "path": rel, "size": (56, 56), "loaded": False})
+            info = ctk.CTkFrame(row, fg_color="transparent")
+            info.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(info, text=p["name"], text_color=THEME["text_main"], font=(THEME["font"], 13, "bold"), anchor="w").pack(anchor="w")
+            ctk.CTkLabel(info, text=f"{p['track_count']} piese", text_color=THEME["text_muted"], font=(THEME["font"], 11), anchor="w").pack(anchor="w")
+            self._pl_button(row, "Sterge", lambda pl=p: self._delete_playlist(pl), side="right").pack_configure(padx=(8, 12))
+            self._pl_button(row, "Redenumeste", lambda pl=p: self._rename_playlist(pl), side="right")
+            self._pl_button(row, "Deschide", lambda pid=p["id"]: self._open_playlist(pid), accent=True, side="right")
+        self._schedule_lazy_load()
+
+    def _open_playlist(self, playlist_id):#deschidere playlist in grila
+        self.library_filter, self.open_playlist_id = "playlists", playlist_id
+        self.switch_tab("library")
+
+    def _refresh_playlists_if_shown(self):#reafisare tab playlisturi daca e vizibil
+        if self.current_view == "library" and self.library_filter == "playlists":
+            self.show_library_view()
+
+    def _new_playlist(self, add_track_id=None):#creare playlist nou, optional cu piesa curenta
+        name = ctk.CTkInputDialog(text="Numele playlistului (1-40 caractere):", title="Playlist nou").get_input()
+        if name is None:
+            return
+        ok, msg, pid = playlists.create_playlist(self.user_id, name)
+        if not ok:
+            messagebox.showerror("Playlist", msg)
+            return
+        if add_track_id is not None:
+            playlists.add_track(self.user_id, pid, add_track_id)
+        self._refresh_playlists_if_shown()
+
+    def _rename_playlist(self, pl):#redenumire playlist
+        name = ctk.CTkInputDialog(text=f"Nume nou pentru \"{pl['name']}\" (1-40 caractere):", title="Redenumeste playlist").get_input()
+        if name is None:
+            return
+        ok, msg = playlists.rename_playlist(self.user_id, pl["id"], name)
+        if not ok:
+            messagebox.showerror("Playlist", msg)
+        self._refresh_playlists_if_shown()
+
+    def _delete_playlist(self, pl):#stergere playlist cu confirmare
+        if not messagebox.askyesno("Sterge playlist", f"Sigur stergi playlistul \"{pl['name']}\"?"):
+            return
+        ok, msg = playlists.delete_playlist(self.user_id, pl["id"])
+        if not ok:
+            messagebox.showerror("Playlist", msg)
+        self._refresh_playlists_if_shown()
+
+    def _move_selected(self, direction: str):#mutare piesa selectata sus/jos in playlistul deschis
+        if not self.selected_track:
+            messagebox.showinfo("Info", "Selecteaza mai intai o piesa din playlist!")
+            return
+        ok, msg = playlists.move_track(self.user_id, self.open_playlist_id, self.selected_track["id"], direction)
+        if not ok:
+            messagebox.showinfo("Playlist", msg)
+            return
+        y = self.canvas.yview()[0]
+        self.show_library_view()
+        self.root.after(30, lambda: (self.canvas.yview_moveto(y), self._schedule_lazy_load()) if self.canvas.winfo_exists() else None)
+
+    def open_playlist_menu(self):#meniu cu bife pt adaugare/scoatere piesa din playlisturi
+        if not self.selected_track:
+            messagebox.showinfo("Info", "Selecteaza mai intai o piesa!")
+            return
+        tid = self.selected_track["id"]
+        inside = playlists.get_playlists_containing(self.user_id, tid)
+        if self._pl_menu:
+            self._pl_menu.destroy()
+        self._pl_menu = menu = tk.Menu(self.root, tearoff=0)
+        self._pl_menu_vars = []#referinte pastrate ca bifele sa nu dispara
+        for p in playlists.get_user_playlists(self.user_id):
+            var = tk.BooleanVar(value=p["id"] in inside)
+            self._pl_menu_vars.append(var)
+            menu.add_checkbutton(label=p["name"], variable=var, command=lambda pid=p["id"], v=var: self._set_in_playlist(pid, tid, v.get()))
+        if self._pl_menu_vars:
+            menu.add_separator()
+        menu.add_command(label="Playlist nou...", command=lambda: self._new_playlist(tid))
+        try:
+            menu.tk_popup(self.btn_playlist.winfo_rootx(), self.btn_playlist.winfo_rooty() + self.btn_playlist.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _set_in_playlist(self, playlist_id, track_id, checked: bool):#adaugare sau scoatere piesa dupa bifa din meniu
+        ok, msg = (playlists.add_track if checked else playlists.remove_track)(self.user_id, playlist_id, track_id)
+        if not ok:
+            messagebox.showinfo("Playlist", msg)
+        self._refresh_playlists_if_shown()
+
+    def _generate_mix(self):#pornire generare mix pe thread separat
+        if self._mix_running:
+            return
+        self._mix_running, uid = True, self.user_id
+        self.btn_mix.configure(text="Se genereaza...", state="disabled")
+
+        def work():
+            try:
+                res = playlists.generate_mix(uid)
+            except Exception as e:
+                res = (False, f"Eroare la generare: {e}", None)
+            self.root.after(0, self._on_mix_done, uid, *res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_mix_done(self, uid, ok, msg, pid):#afisare rezultat generare mix
+        self._mix_running = False
+        if not self.content_inner.winfo_exists() or uid != self.user_id:#dashboard inchis (logout)
+            return
+        if self.btn_mix and self.btn_mix.winfo_exists():
+            self.btn_mix.configure(text="Genereaza mix", state="normal")
+        if not ok:
+            messagebox.showinfo("Genereaza mix", msg)
+            return
+        self._open_playlist(pid)
 
     def show_profile_view(self):#afisare pagina de profil cu statistici si recenzii
         self.current_view, self.current_tracks = "profile", []
@@ -454,11 +738,11 @@ class DashboardUI:
         top_art = Counter(t.get("artist", "") for t in favs if t.get("artist")).most_common(3)
         top_gen = Counter(t.get("genre", "") for t in favs if t.get("genre")).most_common(3)
         ctk.CTkLabel(aff_card, text="Artisti preferati:", text_color=THEME["text_muted"], font=(THEME["font"], 11)).pack(anchor="w", padx=16, pady=(4, 0))
-        ctk.CTkLabel(aff_card, text=", ".join(f"{a} ({c})" for a, c in top_art) or "Nicio piesa apreciata inca",
-                     text_color=THEME["text_main"], font=(THEME["font"], 12, "bold"), wraplength=240, justify="left").pack(anchor="w", padx=16, pady=(0, 10))
+        self._wrap(0.4, 56, ctk.CTkLabel(aff_card, text=", ".join(f"{a} ({c})" for a, c in top_art) or "Nicio piesa apreciata inca",
+                     text_color=THEME["text_main"], font=(THEME["font"], 12, "bold"), justify="left")).pack(anchor="w", padx=16, pady=(0, 10))
         ctk.CTkLabel(aff_card, text="Genuri dominante:", text_color=THEME["text_muted"], font=(THEME["font"], 11)).pack(anchor="w", padx=16)
-        ctk.CTkLabel(aff_card, text=", ".join(f"{g} ({c})" for g, c in top_gen) or "Niciun gen conturat inca",
-                     text_color=THEME["accent"], font=(THEME["font"], 12, "bold"), wraplength=240, justify="left").pack(anchor="w", padx=16, pady=(0, 12))
+        self._wrap(0.4, 56, ctk.CTkLabel(aff_card, text=", ".join(f"{g} ({c})" for g, c in top_gen) or "Niciun gen conturat inca",
+                     text_color=THEME["accent"], font=(THEME["font"], 12, "bold"), justify="left")).pack(anchor="w", padx=16, pady=(0, 12))
 
         #lista cu recenziile scrise de utilizator
         ctk.CTkLabel(self.content_inner, text="RECENZIILE SI NOTELE TALE", text_color=THEME["text_sub"], font=(THEME["font"], 11, "bold")).pack(anchor="w", padx=8, pady=(4, 8))
@@ -477,7 +761,12 @@ class DashboardUI:
             if item.get("user_rating"):
                 ctk.CTkLabel(tr, text=f"Nota: {item['user_rating'] / 2.0:.1f}/5.0", text_color=THEME["accent"], font=(THEME["font"], 12, "bold")).pack(side="right")
             if item.get("user_review"):
-                ctk.CTkLabel(rc, text=f"\"{item['user_review']}\"", text_color=THEME["text_sub"], font=(THEME["font"], 12), wraplength=720, justify="left").pack(anchor="w", padx=14, pady=(0, 10))
+                self._wrap(1.0, 48, ctk.CTkLabel(rc, text=f"\"{item['user_review']}\"", text_color=THEME["text_sub"], font=(THEME["font"], 12), justify="left")).pack(anchor="w", padx=14, pady=(0, 10))
+
+    def _wrap(self, frac: float, off: int, lbl):#wraplength calculat din latimea grilei, actualizat la resize
+        lbl.configure(wraplength=max(120, int(self.canvas.winfo_width() / self.root._get_window_scaling() * frac) - off))
+        self._wrap_labels.append((lbl, frac, off))
+        return lbl
 
     def change_profile_picture(self):#alegere si salvare poza noua de profil
         if not (path := filedialog.askopenfilename(title="Alege poza de profil (PNG, JPG - max 5 MB)", filetypes=[("Imagini", "*.png *.jpg *.jpeg")])):
@@ -504,11 +793,11 @@ class DashboardUI:
                               text_color="#000000", font=(THEME["font"], 12, "bold"), command=cta_cmd).pack(pady=(0, 24))
             return
 
-        w = self.canvas.winfo_width()
-        self.last_cols = cols = max(2, (780 if w <= 20 else w) // 176)
+        cols, self._grid_holder = self._calc_cols(), holder
         fav_ids = {t["id"] for t in auth.get_user_library(self.user_id)["favorites"]}
-        for idx, track in enumerate(tracks[:48]):
-            self._create_poster_card(holder, track, idx // cols, idx % cols, track["id"] in fav_ids)
+        self.grid_cards = [self._create_poster_card(holder, track, idx // cols, idx % cols, track["id"] in fav_ids)
+                           for idx, track in enumerate(tracks[:48])]
+        self._arrange_grid(cols)
         self._schedule_lazy_load()
 
     def _create_poster_card(self, parent, track, row, col, is_liked: bool):#construire card individual pt o piesa din grila
@@ -557,6 +846,7 @@ class DashboardUI:
             w.bind("<Enter>", on_enter, add="+")
             w.bind("<Leave>", on_leave, add="+")
             w.bind("<Button-1>", lambda _, t=track: self.select_track(t))
+        return card
 
     def _schedule_lazy_load(self):#programare incarcare imagini vizibile
         if self._lazy_after_id:
@@ -605,8 +895,20 @@ class DashboardUI:
         if lbl.winfo_exists():
             lbl.configure(image=self.image_cache[key], text="")
 
+    def _load_inspector_cover(self, track):#afisare coperta mare la dimensiunea layout-ului curent
+        rel_cover, sz = track.get("cover_path", ""), (self.cover_size, self.cover_size)
+        if (rel_cover, sz) in self.image_cache:
+            self.cover_box.configure(image=self.image_cache[(rel_cover, sz)], text="")
+        elif rel_cover:
+            self.cover_box.configure(image=self.placeholder_img, text="")
+            threading.Thread(target=self._decode_covers_bg, args=([{"label": self.cover_box, "path": rel_cover, "size": sz}],), daemon=True).start()
+        else:
+            self.cover_box.configure(image=None, text="NO COVER")
+
     def select_track(self, track):#afisare detalii in panoul din dreapta cand selectezi o piesa
         prev_id = self.selected_track["id"] if self.selected_track else None
+        if track["id"] != prev_id:
+            self.stop_preview()
         self.selected_track = track
         if prev_id in self.card_registry and self.card_registry[prev_id].winfo_exists():
             self.card_registry[prev_id].configure(border_color=THEME["border"])
@@ -624,15 +926,9 @@ class DashboardUI:
             ctk.CTkLabel(self.tags_frame, text=f" #{tg} ", fg_color=THEME["bg_card"], text_color=THEME["accent"],
                          corner_radius=6, font=(THEME["font"], 11, "bold")).pack(side="left", padx=4)
 
-        rel_cover = track.get("cover_path", "")
-        key_big = (rel_cover, (200, 200))
-        if key_big in self.image_cache:
-            self.cover_box.configure(image=self.image_cache[key_big], text="")
-        elif rel_cover:
-            self.cover_box.configure(image=self.placeholder_img, text="")
-            threading.Thread(target=self._decode_covers_bg, args=([{"label": self.cover_box, "path": rel_cover, "size": (200, 200)}],), daemon=True).start()
-        else:
-            self.cover_box.configure(image=None, text="NO COVER")
+        self._load_inspector_cover(track)
+        if self.layout_mode == "narrow":
+            self.show_inspector_overlay()
 
         state = auth.get_track_user_state(self.user_id, track["id"])
         self.current_half_stars = state["rating"] or 0
@@ -685,6 +981,60 @@ class DashboardUI:
         self.select_track(self.selected_track)
         if self.current_view in ("library", "profile", "foryou"):
             self.switch_tab(self.current_view)
+
+    def _logout(self):#oprire preview inainte de iesire
+        self.stop_preview()
+        self.on_logout()
+
+    def toggle_preview(self):#play, pauza sau reluare preview
+        if not self.selected_track:
+            messagebox.showinfo("Info", "Selecteaza mai intai o piesa!")
+            return
+        if self.player.is_paused:
+            self.player.resume()
+            self.btn_play.configure(text="Pauza")
+        elif self.player.is_playing:
+            self.player.pause()
+            self.btn_play.configure(text="Continua")
+        else:
+            tid, req = self.selected_track["id"], self._preview_req
+            self.btn_play.configure(text="Se incarca...", state="disabled")
+            threading.Thread(target=lambda: self.root.after(0, self._on_preview_ready, req, download_preview(tid)), daemon=True).start()
+
+    def _on_preview_ready(self, req: int, path: str):#pornire redare dupa descarcare
+        #cererea e veche daca intre timp s-a apelat stop_preview (alta piesa, logout) sau s-a inchis dashboard-ul
+        if not self.btn_play.winfo_exists() or req != self._preview_req:
+            return
+        ok, msg = self.player.play(path) if path else (False, "Nu exista preview pentru aceasta piesa.")
+        if not ok:
+            self.stop_preview()
+            messagebox.showinfo("Preview", msg)
+            return
+        self.btn_play.configure(text="Pauza", state="normal")
+        self._tick_preview()
+
+    def _tick_preview(self):#actualizare bara de progres la 250ms
+        self._preview_after_id = None
+        if not self.lbl_preview.winfo_exists():
+            return
+        if self.player.finished():
+            self.stop_preview()
+            return
+        pos = self.player.position()
+        self.preview_bar.set(pos / PREVIEW_LEN)
+        self.lbl_preview.configure(text=f"{int(pos) // 60}:{int(pos) % 60:02d} / 0:30")
+        self._preview_after_id = self.root.after(250, self._tick_preview)
+
+    def stop_preview(self):#oprire preview si resetare controale
+        self._preview_req += 1#invalideaza descarcarile in curs
+        if self._preview_after_id:
+            self.root.after_cancel(self._preview_after_id)
+            self._preview_after_id = None
+        self.player.stop()
+        if self.btn_play.winfo_exists():
+            self.btn_play.configure(text="Asculta", state="normal")
+            self.preview_bar.set(0)
+            self.lbl_preview.configure(text="0:00 / 0:30")
 
     def save_review_and_rating(self):#salvare recenzie scrisa si nota
         if not self.selected_track:

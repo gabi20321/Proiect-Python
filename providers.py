@@ -1,3 +1,4 @@
+import os
 import time
 import threading
 import urllib.parse
@@ -5,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional
 import requests
 
-from config import COVERS_DIR, LASTFM_API_KEY
+from config import COVERS_DIR, PREVIEWS_DIR, LASTFM_API_KEY
 from database import cache_get, cache_set, upsert_track, get_all_tracks
 
 
@@ -70,6 +71,33 @@ def download_cover_file(track_id: str, cover_url: str) -> str:#descarcare copert
             return rel_path
     except requests.RequestException:
         pass
+    return ""
+
+
+def fetch_preview_url(track_id: str) -> str:#link preview 30s de la deezer, fara cache (linkurile expira)
+    deezer_bucket.consume()
+    try:
+        data = requests.get(f"https://api.deezer.com/track/{track_id.removeprefix('dz_')}", timeout=8).json()
+    except (requests.RequestException, ValueError):
+        return ""
+    return (data.get("preview") or "") if isinstance(data, dict) and "error" not in data else ""
+
+
+def download_preview(track_id: str) -> str:#descarcare preview mp3 in folderul previews, intoarce calea absoluta
+    abs_path = PREVIEWS_DIR / f"{track_id}.mp3"
+    if abs_path.exists() and abs_path.stat().st_size > 0:
+        return str(abs_path)
+    if not (url := fetch_preview_url(track_id)):
+        return ""
+    tmp_path = abs_path.with_suffix(".part")
+    try:
+        resp = requests.get(url, timeout=8)
+        if resp.status_code == 200 and resp.content:
+            tmp_path.write_bytes(resp.content)
+            os.replace(tmp_path, abs_path)
+            return str(abs_path)
+    except (requests.RequestException, OSError):#alt thread poate sa fi scris deja fisierul
+        return str(abs_path) if abs_path.exists() else ""
     return ""
 
 

@@ -14,7 +14,14 @@ class MainApp:
         self.root.geometry("1220x760")
         self.root.configure(fg_color=THEME["bg_main"])
         self.current_user = None
+        self.dashboard_ui = None
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.show_auth()
+
+    def on_close(self):#oprire preview audio si inchidere fereastra
+        if self.dashboard_ui:
+            self.dashboard_ui.stop_preview()
+        self.root.destroy()
 
     def clear_root(self):#stergere elemente din fereastra principala
         for widget in self.root.winfo_children():

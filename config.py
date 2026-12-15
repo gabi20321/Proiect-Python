@@ -14,10 +14,12 @@ LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "")
 DB_PATH = BASE_DIR / "musicmeter_v2.db"
 COVERS_DIR = BASE_DIR / "covers"
 AVATARS_DIR = BASE_DIR / "avatars"
+PREVIEWS_DIR = BASE_DIR / "previews"
 
 #creare foldere daca nu exista
 COVERS_DIR.mkdir(exist_ok=True)
 AVATARS_DIR.mkdir(exist_ok=True)
+PREVIEWS_DIR.mkdir(exist_ok=True)
 
 #culori stil 
 THEME = {
