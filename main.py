@@ -2,6 +2,7 @@ import customtkinter as ctk
 from config import THEME
 from ui_auth import AuthUI
 from ui_dashboard import DashboardUI
+from explore_filters import attach_explore_filters
 
 #setare tema intunecata implicita
 ctk.set_appearance_mode("dark")
@@ -35,6 +36,7 @@ class MainApp:
     def show_dashboard(self):#afisare ecran principal dashboard
         self.clear_root()
         self.dashboard_ui = DashboardUI(self.root, self.current_user, self.logout)
+        attach_explore_filters(self.dashboard_ui)
 
     def on_login_success(self, username: str):#actiune la conectare reusita
         self.current_user = username
